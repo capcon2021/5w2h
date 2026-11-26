@@ -1395,17 +1395,38 @@ function notificarWhatsApp(texto) {
 const SUPABASE_URL = "https://bubviycvssuduopmjchj.supabase.co";
 const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImJ1YnZpeWN2c3N1ZHVvcG1qY2hqIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODQ4MDQ1OTMsImV4cCI6MjEwMDM4MDU5M30.kj1yct4cGxtCFjsu00oCgPC3bwRyU7T6gZEJ4zGxoIY";
 
+// Tempo máximo de espera por resposta do Supabase. Sem isso, se o servidor
+// não responder (projeto pausado/acordando, rede instável), a tela ficava
+// presa em "Carregando..." para sempre.
+const SUPABASE_TIMEOUT_MS = 15000;
+let falhasDeConexao = 0; // quantas consultas falharam por rede/tempo esgotado
+
 async function sb(path, opts = {}) {
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
-    ...opts,
-    headers: {
-      "apikey": SUPABASE_KEY,
-      "Authorization": `Bearer ${SUPABASE_KEY}`,
-      "Content-Type": "application/json",
-      "Prefer": opts.prefer || "return=representation",
-      ...(opts.headers || {})
-    }
-  });
+  const controle = new AbortController();
+  const timer = setTimeout(() => controle.abort(), SUPABASE_TIMEOUT_MS);
+  let res;
+  try {
+    res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+      ...opts,
+      signal: controle.signal,
+      headers: {
+        "apikey": SUPABASE_KEY,
+        "Authorization": `Bearer ${SUPABASE_KEY}`,
+        "Content-Type": "application/json",
+        "Prefer": opts.prefer || "return=representation",
+        ...(opts.headers || {})
+      }
+    });
+  } catch (err) {
+    falhasDeConexao++;
+    const e = new Error(err.name === "AbortError"
+      ? `O servidor (Supabase) não respondeu em ${SUPABASE_TIMEOUT_MS / 1000}s`
+      : `Sem conexão com o servidor (Supabase): ${err.message}`);
+    e.semConexao = true;
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) {
     const txt = await res.text();
     throw new Error(`Erro Supabase (${res.status}): ${txt}`);
@@ -1421,9 +1442,10 @@ async function sb(path, opts = {}) {
    seja na tela de login ou já logado no sistema. */
 async function pingSupabase() {
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/cap_usuarios?select=id&limit=1`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/cap_usuarios?select=id&limit=1`, {
       headers: { "apikey": SUPABASE_KEY, "Authorization": `Bearer ${SUPABASE_KEY}` }
     });
+    if (!res.ok) { console.warn("Ping Supabase respondeu com erro HTTP", res.status); return; }
     console.log("Ping Supabase OK -", new Date().toLocaleTimeString());
   } catch (e) {
     console.warn("Ping Supabase falhou (sem rede ou projeto indisponível):", e.message);
@@ -1618,7 +1640,9 @@ document.getElementById("form-login").addEventListener("submit", async (e) => {
     garantirChartJs(() => {}); // dispara o carregamento em paralelo, sem bloquear o login
     iniciarApp();
   } catch (err) {
-    erroEl.textContent = "Não foi possível conectar. Verifique sua internet e tente novamente.";
+    erroEl.textContent = err.semConexao
+      ? "O servidor não respondeu. Verifique sua internet; se ela estiver ok, o banco de dados pode estar pausado — avise a CAP Consultoria."
+      : "Não foi possível entrar: " + err.message;
     erroEl.style.display = "block";
     console.error(err);
   }
@@ -1693,7 +1717,10 @@ async function iniciarApp() {
   }
 
   try {
-    if (avisosCarregamento.length > 0 && usuarioAtual.tipo === "admin") {
+    if (falhasDeConexao > 0) {
+      // Problema de conexão com o servidor: avisa TODOS os perfis, com botão para tentar de novo.
+      mostrarBannerAviso(`Não foi possível conectar ao servidor do sistema — os dados não foram carregados. Verifique sua internet; se ela estiver funcionando, o banco de dados (Supabase) pode estar pausado ou fora do ar. <button onclick="location.reload()" style="margin-left:8px;border:1px solid var(--linha);background:var(--branco, #fff);border-radius:6px;padding:3px 10px;cursor:pointer;font-weight:600;">Tentar novamente</button>`);
+    } else if (avisosCarregamento.length > 0 && usuarioAtual.tipo === "admin") {
       mostrarBannerAviso(`Algumas informações (${avisosCarregamento.join(", ")}) não puderam ser carregadas. Se você acabou de atualizar o sistema, rode o script de migração mais recente no Supabase.`);
     }
   } catch (err) {
@@ -1957,6 +1984,13 @@ aplicarTema(temaAtual());
 // existir no banco (ex: migração ainda não rodada), isso não impede o
 // carregamento do restante do sistema — a tela nunca fica em branco.
 async function carregarComSeguranca(promessa, valorPadrao, nomeRecurso) {
+  // Se o servidor já não respondeu numa consulta anterior, não espera de novo
+  // (evita somar vários tempos esgotados seguidos antes de mostrar o aviso).
+  if (falhasDeConexao > 0) {
+    promessa.catch(() => {});
+    avisosCarregamento.push(nomeRecurso);
+    return valorPadrao;
+  }
   try {
     return await promessa;
   } catch (err) {
@@ -1968,6 +2002,7 @@ async function carregarComSeguranca(promessa, valorPadrao, nomeRecurso) {
 
 async function carregarDados() {
   avisosCarregamento = [];
+  falhasDeConexao = 0;
   todasCategorias = await carregarComSeguranca(sb(`cap_categorias?select=*&order=nome.asc`), [], "categorias");
   todasAreas = await carregarComSeguranca(sb(`cap_areas?select=*&order=nome.asc`), [], "áreas de acesso");
   reconstruirAreas();
